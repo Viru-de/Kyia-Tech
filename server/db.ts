@@ -1,8 +1,10 @@
 import mysql from 'mysql2/promise';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
+import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import {
   CompanySettings,
   Client,
@@ -48,17 +50,140 @@ export interface DatabaseStatus {
   };
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const JSON_DB_PATH = path.join(DATA_DIR, 'klyia_db.json');
-
-// Ensure data directory exists
-if (!fs.existsSync(DATA_DIR)) {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  } catch (err) {
-    console.error('Error creating data directory:', err);
+function loadEnvConfig() {
+  dotenv.config();
+  const cwdEnv = path.resolve(process.cwd(), '.env');
+  if (!fs.existsSync(cwdEnv)) {
+    try {
+      const currentDir = path.dirname(fileURLToPath(import.meta.url));
+      const parentEnv = path.resolve(currentDir, '..', '.env');
+      if (fs.existsSync(parentEnv)) {
+        dotenv.config({ path: parentEnv });
+      }
+    } catch {
+      // Ignore path resolution issues
+    }
   }
 }
+
+loadEnvConfig();
+
+export interface MappedDbError {
+  statusCode: number;
+  userMessage: string;
+  code?: string;
+}
+
+export function logAndMapDatabaseError(
+  err: any,
+  context: string,
+  fallbackMessage: string
+): MappedDbError {
+  const code = err?.code as string | undefined;
+  const errno = err?.errno as number | undefined;
+  const sqlState = err?.sqlState as string | undefined;
+  const rawMessage = err?.sqlMessage || err?.message || String(err);
+
+  console.error(`[MySQL Error] ${context}:`, {
+    code: code || 'UNKNOWN',
+    errno: errno ?? null,
+    sqlState: sqlState || null,
+    message: rawMessage,
+  });
+
+  if (err?.statusCode && err?.userMessage) {
+    return { statusCode: err.statusCode, userMessage: err.userMessage, code };
+  }
+
+  switch (code) {
+    case 'ER_DUP_ENTRY':
+      return {
+        statusCode: 409,
+        code,
+        userMessage: 'A record with this unique identifier already exists. Please try again.',
+      };
+    case 'ER_BAD_FIELD_ERROR':
+      return {
+        statusCode: 500,
+        code,
+        userMessage:
+          'Database schema mismatch: one or more required columns are missing in MySQL. Check server logs for details.',
+      };
+    case 'ER_NO_SUCH_TABLE':
+      return {
+        statusCode: 500,
+        code,
+        userMessage: 'Required database table does not exist in MySQL. Please verify database schema.',
+      };
+    case 'ER_DATA_TOO_LONG':
+      return {
+        statusCode: 400,
+        code,
+        userMessage: 'One or more fields exceed the maximum allowed length in the database.',
+      };
+    case 'ER_BAD_NULL_ERROR':
+    case 'ER_NO_DEFAULT_FOR_FIELD':
+      return {
+        statusCode: 400,
+        code,
+        userMessage: 'Required database field is missing or null.',
+      };
+    case 'ER_TRUNCATED_WRONG_VALUE':
+    case 'ER_TRUNCATED_WRONG_VALUE_FOR_FIELD':
+    case 'WARN_DATA_TRUNCATED':
+      return {
+        statusCode: 400,
+        code,
+        userMessage: 'One or more fields contain an invalid value or format for the database.',
+      };
+    case 'ER_NO_REFERENCED_ROW_2':
+    case 'ER_ROW_IS_REFERENCED_2':
+      return {
+        statusCode: 400,
+        code,
+        userMessage: 'Database foreign key constraint prevented this operation.',
+      };
+    case 'DB_NOT_CONNECTED':
+    case 'ECONNREFUSED':
+    case 'ETIMEDOUT':
+    case 'ENOTFOUND':
+    case 'EHOSTUNREACH':
+    case 'PROTOCOL_CONNECTION_LOST':
+    case 'ER_ACCESS_DENIED_ERROR':
+    case 'ER_DBACCESS_DENIED_ERROR':
+    case 'ER_BAD_DB_ERROR':
+      return {
+        statusCode: 503,
+        code,
+        userMessage: 'Database connection unavailable. Please verify MySQL server status and credentials.',
+      };
+    default:
+      return {
+        statusCode: 500,
+        code,
+        userMessage: fallbackMessage,
+      };
+  }
+}
+
+function safeJsonParse<T>(value: unknown, fallback: T): T {
+  if (value === null || value === undefined || value === '') return fallback;
+  if (typeof value !== 'string') return value as T;
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function toSafeNumber(value: unknown, fallback = 0): number {
+  if (value === null || value === undefined || value === '') return fallback;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : fallback;
+}
+
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const JSON_DB_PATH = path.join(DATA_DIR, 'klyia_db.json');
 
 export interface ServerUserRecord {
   id: string;
@@ -153,8 +278,56 @@ class DatabaseManager {
   private store: ServerDataStore;
 
   constructor() {
-    this.store = this.readJSONStore();
-    this.ensureStoreAuthUsers();
+    if (this.isStrictMySQL()) {
+      // Do not read or write local JSON storage when STRICT_MYSQL=true
+      this.store = {
+        settings: initialCompanySettings,
+        clients: [],
+        purchases: [],
+        payments: [],
+        renewals: [],
+        quotations: [],
+        invoices: [],
+        expenses: [],
+        assets: [],
+        logs: [],
+        users: [],
+        sessions: [],
+        passwordResets: [],
+      };
+    } else {
+      this.ensureDataDirectory();
+      this.store = this.readJSONStore();
+      this.ensureStoreAuthUsers();
+    }
+  }
+
+  private isStrictMySQL(): boolean {
+    return (process.env.STRICT_MYSQL || '').trim().toLowerCase() === 'true';
+  }
+
+  private ensureMySQLConnection(operation: string): boolean {
+    if (this.isMySQLActive && this.pool) {
+      return true;
+    }
+    if (this.isStrictMySQL()) {
+      const err: any = new Error(
+        `MySQL database is not connected (STRICT_MYSQL=true) while executing ${operation}.`
+      );
+      err.code = 'DB_NOT_CONNECTED';
+      throw err;
+    }
+    return false;
+  }
+
+  private ensureDataDirectory() {
+    if (!fs.existsSync(DATA_DIR)) {
+      try {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+      } catch (err) {
+        console.error('Error creating data directory:', err);
+      }
+    }
   }
 
   private ensureStoreAuthUsers() {
@@ -288,7 +461,9 @@ class DatabaseManager {
   }
 
   private writeJSONStore(data: ServerDataStore) {
+    if (this.isStrictMySQL()) return;
     try {
+      this.ensureDataDirectory();
       fs.writeFileSync(JSON_DB_PATH, JSON.stringify(data, null, 2), 'utf-8');
       if (fs.existsSync(JSON_DB_PATH)) {
         this.lastMtime = fs.statSync(JSON_DB_PATH).mtimeMs;
@@ -299,16 +474,22 @@ class DatabaseManager {
   }
 
   private persistStore() {
+    if (this.isStrictMySQL()) return;
     this.writeJSONStore(this.store);
   }
 
   public async initialize(): Promise<void> {
-    const host = process.env.DB_HOST;
-    const user = process.env.DB_USER;
+    loadEnvConfig();
+    const host = process.env.DB_HOST?.trim();
+    const user = process.env.DB_USER?.trim();
     const password = process.env.DB_PASSWORD;
-    const database = process.env.DB_NAME;
+    const database = process.env.DB_NAME?.trim();
     const port = parseInt(process.env.DB_PORT || '3306', 10);
-    const isProduction = process.env.NODE_ENV === 'production';
+    const strictMySQL = this.isStrictMySQL();
+
+    console.log(
+      `[Database] Initializing (NODE_ENV=${process.env.NODE_ENV || 'development'}, STRICT_MYSQL=${strictMySQL}, DB_HOST=${host ? '[CONFIGURED]' : '[UNSET]'})`
+    );
 
     if (host && user && database) {
       try {
@@ -322,12 +503,14 @@ class DatabaseManager {
           waitForConnections: true,
           connectionLimit: 10,
           queueLimit: 0,
+          connectTimeout: 10000,
           enableKeepAlive: true,
           keepAliveInitialDelay: 0,
         });
 
         // Test connection
         const conn = await this.pool.getConnection();
+        await conn.ping();
         conn.release();
         this.isMySQLActive = true;
         console.log('[Database] Successfully connected to MySQL pool.');
@@ -336,23 +519,95 @@ class DatabaseManager {
         await this.initMySQLTables();
         await this.initDefaultAdminUser();
       } catch (err: any) {
-        if (isProduction && process.env.STRICT_MYSQL === 'true') {
-          // Strictly fail only when explicitly configured
-          throw new Error(
-            `[Production Database Failure] Unable to connect to Hostinger MySQL database at ${host}:${port}/${database} (${err.message}).`
-          );
-        }
-        console.warn(`[Database] Could not connect to MySQL (${err.message}). Using persistent server storage (data/klyia_db.json).`);
+        console.error('[Database] MySQL connection failed:', {
+          code: err?.code || 'UNKNOWN',
+          errno: err?.errno ?? null,
+          sqlState: err?.sqlState || null,
+          message: err?.sqlMessage || err?.message,
+        });
         this.isMySQLActive = false;
         this.pool = null;
+
+        if (strictMySQL) {
+          throw new Error(
+            `[MySQL Failure] STRICT_MYSQL=true and unable to connect to MySQL at ${host}:${port}/${database} (${err?.code || err?.message}).`
+          );
+        }
+        console.warn(`[Database] Falling back to local persistent storage (data/klyia_db.json).`);
       }
     } else {
-      if (isProduction && process.env.STRICT_MYSQL === 'true') {
+      if (strictMySQL) {
         throw new Error(
-          '[Production Configuration Error] Missing Hostinger MySQL credentials in production environment.'
+          '[Configuration Error] STRICT_MYSQL=true requires DB_HOST, DB_USER, and DB_NAME environment variables.'
         );
       }
-      console.log('[Database] DB_HOST not configured. Using persistent server storage (data/klyia_db.json). Ready for Hostinger MySQL when credentials are provided in .env.');
+      console.log('[Database] DB_HOST not configured. Using local persistent storage (data/klyia_db.json) in non-strict mode.');
+    }
+  }
+
+  private async ensureClientTableColumns(): Promise<void> {
+    if (!this.pool) return;
+    const [columnRows]: any = await this.pool.query(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'clients'`
+    );
+    const existingColumns = new Set<string>(
+      (columnRows || []).map((row: any) => String(row.COLUMN_NAME).toLowerCase())
+    );
+
+    const requiredColumns: Array<{ name: string; definition: string }> = [
+      { name: 'company_name', definition: "VARCHAR(255) DEFAULT ''" },
+      { name: 'contact_person', definition: "VARCHAR(255) DEFAULT ''" },
+      { name: 'whatsapp', definition: "VARCHAR(50) DEFAULT ''" },
+      { name: 'email', definition: "VARCHAR(255) DEFAULT ''" },
+      { name: 'gstin', definition: "VARCHAR(50) DEFAULT ''" },
+      { name: 'pan', definition: "VARCHAR(50) DEFAULT ''" },
+      { name: 'address', definition: 'TEXT' },
+      { name: 'area', definition: "VARCHAR(255) DEFAULT ''" },
+      { name: 'city', definition: "VARCHAR(100) DEFAULT ''" },
+      { name: 'district', definition: "VARCHAR(100) DEFAULT ''" },
+      { name: 'state', definition: "VARCHAR(100) DEFAULT ''" },
+      { name: 'pincode', definition: "VARCHAR(20) DEFAULT ''" },
+      { name: 'country', definition: "VARCHAR(100) DEFAULT 'India'" },
+      { name: 'website', definition: "VARCHAR(255) DEFAULT ''" },
+      { name: 'industry', definition: "VARCHAR(100) DEFAULT ''" },
+      { name: 'client_type', definition: "VARCHAR(50) DEFAULT 'NEW CLIENT'" },
+      { name: 'notes', definition: 'TEXT' },
+      { name: 'last_purchase_date', definition: 'VARCHAR(50) DEFAULT NULL' },
+      { name: 'next_renewal_date', definition: 'VARCHAR(50) DEFAULT NULL' },
+      { name: 'status', definition: "VARCHAR(50) NOT NULL DEFAULT 'Active'" },
+      { name: 'pipeline_stage', definition: "VARCHAR(100) NOT NULL DEFAULT 'Requirement Received'" },
+      { name: 'map_url', definition: 'TEXT' },
+      { name: 'assigned_to', definition: "VARCHAR(100) DEFAULT ''" },
+      { name: 'services', definition: 'JSON' },
+      { name: 'project_title', definition: "VARCHAR(255) DEFAULT ''" },
+      { name: 'estimated_value', definition: 'DECIMAL(12,2) DEFAULT 0.00' },
+      { name: 'total_bill_amount', definition: 'DECIMAL(12,2) DEFAULT 0.00' },
+      { name: 'advance_received', definition: 'DECIMAL(12,2) DEFAULT 0.00' },
+      { name: 'pending_amount', definition: 'DECIMAL(12,2) DEFAULT 0.00' },
+      { name: 'due_date', definition: 'VARCHAR(50) DEFAULT NULL' },
+      { name: 'payment_status', definition: "VARCHAR(50) DEFAULT 'Pending'" },
+      { name: 'is_archived', definition: 'TINYINT(1) DEFAULT 0' },
+      { name: 'archived_at', definition: 'VARCHAR(50) DEFAULT NULL' },
+    ];
+
+    for (const col of requiredColumns) {
+      if (!existingColumns.has(col.name.toLowerCase())) {
+        try {
+          await this.pool.query(
+            `ALTER TABLE \`clients\` ADD COLUMN \`${col.name}\` ${col.definition}`
+          );
+          console.log(`[Database] Added missing column clients.${col.name}`);
+        } catch (alterErr: any) {
+          console.error(`[Database] Failed adding column clients.${col.name}:`, {
+            code: alterErr?.code,
+            errno: alterErr?.errno,
+            sqlState: alterErr?.sqlState,
+            message: alterErr?.sqlMessage || alterErr?.message,
+          });
+          throw alterErr;
+        }
+      }
     }
   }
 
@@ -366,39 +621,41 @@ class DatabaseManager {
       ];
       const schemaPath = candidates.find((p) => fs.existsSync(p));
       if (schemaPath) {
-        const sql = fs.readFileSync(schemaPath, 'utf-8');
-        const statements = sql
+        const rawSql = fs.readFileSync(schemaPath, 'utf-8');
+        // Strip SQL single-line comments before splitting by semicolon so CREATE TABLE statements are preserved
+        const cleanedSql = rawSql.replace(/^\s*--.*$/gm, '');
+        const statements = cleanedSql
           .split(';')
           .map((s) => s.trim())
-          .filter((s) => s.length > 0 && !s.startsWith('--'));
+          .filter((s) => s.length > 0);
 
         for (const stmt of statements) {
           try {
             await this.pool.query(stmt);
-          } catch (e) {
-            // Ignore benign duplicate warnings
+          } catch (e: any) {
+            if (e?.code !== 'ER_TABLE_EXISTS_ERROR') {
+              console.error('[Database] Schema statement warning:', {
+                code: e?.code,
+                errno: e?.errno,
+                message: e?.sqlMessage || e?.message,
+              });
+            }
           }
         }
-
-        // Ensure client billing columns exist
-        const clientAlterQueries = [
-          'ALTER TABLE clients ADD COLUMN IF NOT EXISTS total_bill_amount DECIMAL(12,2) DEFAULT 0.00',
-          'ALTER TABLE clients ADD COLUMN IF NOT EXISTS advance_received DECIMAL(12,2) DEFAULT 0.00',
-          'ALTER TABLE clients ADD COLUMN IF NOT EXISTS pending_amount DECIMAL(12,2) DEFAULT 0.00',
-          'ALTER TABLE clients ADD COLUMN IF NOT EXISTS due_date VARCHAR(50) DEFAULT NULL',
-          'ALTER TABLE clients ADD COLUMN IF NOT EXISTS payment_status VARCHAR(50) DEFAULT "Pending"',
-        ];
-        for (const aq of clientAlterQueries) {
-          try {
-            await this.pool.query(aq);
-          } catch {
-            // Ignore benign error if exists or syntax
-          }
-        }
-        console.log('[Database] MySQL tables verified.');
       }
-    } catch (e) {
-      console.error('[Database] Error executing MySQL schema init:', e);
+
+      await this.ensureClientTableColumns();
+      console.log('[Database] MySQL tables and client columns verified.');
+    } catch (e: any) {
+      console.error('[Database] Error executing MySQL schema init:', {
+        code: e?.code,
+        errno: e?.errno,
+        sqlState: e?.sqlState,
+        message: e?.sqlMessage || e?.message,
+      });
+      if (this.isStrictMySQL()) {
+        throw e;
+      }
     }
   }
 
@@ -489,8 +746,54 @@ class DatabaseManager {
           },
         };
       } catch (err: any) {
-        console.error('Error fetching MySQL stats:', err);
+        console.error('[MySQL Error] getStatus failed:', {
+          code: err?.code,
+          errno: err?.errno,
+          sqlState: err?.sqlState,
+          message: err?.sqlMessage || err?.message,
+        });
+        if (this.isStrictMySQL()) {
+          return {
+            connected: false,
+            type: 'mysql',
+            host: process.env.DB_HOST,
+            database: process.env.DB_NAME,
+            message: 'MySQL connection error while checking database status.',
+            counts: {
+              clients: 0,
+              purchases: 0,
+              quotations: 0,
+              invoices: 0,
+              payments: 0,
+              renewals: 0,
+              expenses: 0,
+              assets: 0,
+              logs: 0,
+            },
+          };
+        }
       }
+    }
+
+    if (this.isStrictMySQL()) {
+      return {
+        connected: false,
+        type: 'mysql',
+        host: process.env.DB_HOST,
+        database: process.env.DB_NAME,
+        message: 'MySQL is not connected (STRICT_MYSQL=true).',
+        counts: {
+          clients: 0,
+          purchases: 0,
+          quotations: 0,
+          invoices: 0,
+          payments: 0,
+          renewals: 0,
+          expenses: 0,
+          assets: 0,
+          logs: 0,
+        },
+      };
     }
 
     return {
@@ -514,67 +817,80 @@ class DatabaseManager {
   // -------------------------------------------------------------
   // CLIENTS CRUD
   // -------------------------------------------------------------
+  private mapClientRow(r: any): Client {
+    const totalBillAmount = toSafeNumber(r.total_bill_amount, 0);
+    const advanceReceived = toSafeNumber(r.advance_received, 0);
+    const pendingAmount =
+      r.pending_amount !== undefined && r.pending_amount !== null
+        ? toSafeNumber(r.pending_amount, 0)
+        : Math.max(0, totalBillAmount - advanceReceived);
+
+    return {
+      id: r.id,
+      clientId: r.client_id,
+      name: r.name,
+      companyName: r.company_name || '',
+      contactPerson: r.contact_person || '',
+      phone: r.phone || '',
+      whatsapp: r.whatsapp || '',
+      email: r.email || '',
+      gstin: r.gstin || '',
+      pan: r.pan || '',
+      address: r.address || '',
+      area: r.area || '',
+      city: r.city || '',
+      district: r.district || '',
+      state: r.state || '',
+      pincode: r.pincode || '',
+      country: r.country || 'India',
+      website: r.website || '',
+      industry: r.industry || '',
+      clientType: r.client_type || 'NEW CLIENT',
+      notes: r.notes || '',
+      dateAdded: r.date_added,
+      lastPurchaseDate: r.last_purchase_date || undefined,
+      nextRenewalDate: r.next_renewal_date || undefined,
+      status: r.status || 'Active',
+      pipelineStage: r.pipeline_stage || 'Requirement Received',
+      mapUrl: r.map_url || undefined,
+      assignedTo: r.assigned_to || '',
+      services: safeJsonParse<Client['services']>(r.services, []),
+      projectTitle: r.project_title || '',
+      estimatedValue: toSafeNumber(r.estimated_value, 0),
+      totalBillAmount,
+      advanceReceived,
+      pendingAmount,
+      dueDate: r.due_date || undefined,
+      paymentStatus:
+        r.payment_status ||
+        (totalBillAmount > 0 && pendingAmount === 0
+          ? 'Paid'
+          : advanceReceived > 0
+          ? 'Partially Paid'
+          : 'Pending'),
+      isArchived: Boolean(r.is_archived),
+      archivedAt: r.archived_at || undefined,
+    };
+  }
+
   public async getClients(includeArchived = false): Promise<Client[]> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('getClients') && this.pool) {
       try {
         const query = includeArchived
           ? 'SELECT * FROM clients ORDER BY date_added DESC'
           : 'SELECT * FROM clients WHERE is_archived = 0 ORDER BY date_added DESC';
         const [rows]: any = await this.pool.query(query);
-        return rows.map((r: any) => ({
-          id: r.id,
-          clientId: r.client_id,
-          name: r.name,
-          companyName: r.company_name,
-          contactPerson: r.contact_person,
-          phone: r.phone,
-          whatsapp: r.whatsapp,
-          email: r.email,
-          gstin: r.gstin,
-          pan: r.pan,
-          address: r.address,
-          area: r.area,
-          city: r.city,
-          district: r.district,
-          state: r.state,
-          pincode: r.pincode,
-          country: r.country,
-          website: r.website,
-          industry: r.industry,
-          clientType: r.client_type,
-          notes: r.notes,
-          dateAdded: r.date_added,
-          lastPurchaseDate: r.last_purchase_date,
-          nextRenewalDate: r.next_renewal_date,
-          status: r.status,
-          pipelineStage: r.pipeline_stage,
-          mapUrl: r.map_url,
-          assignedTo: r.assigned_to,
-          services: typeof r.services === 'string' ? JSON.parse(r.services) : r.services || [],
-          projectTitle: r.project_title,
-          estimatedValue: Number(r.estimated_value) || 0,
-          totalBillAmount: Number(r.total_bill_amount) || 0,
-          advanceReceived: Number(r.advance_received) || 0,
-          pendingAmount: r.pending_amount !== undefined && r.pending_amount !== null
-            ? Number(r.pending_amount)
-            : Math.max(0, (Number(r.total_bill_amount) || 0) - (Number(r.advance_received) || 0)),
-          dueDate: r.due_date || undefined,
-          paymentStatus: r.payment_status || (
-            (Number(r.total_bill_amount) || 0) > 0 && Math.max(0, (Number(r.total_bill_amount) || 0) - (Number(r.advance_received) || 0)) === 0
-              ? 'Paid'
-              : (Number(r.advance_received) || 0) > 0
-              ? 'Partially Paid'
-              : 'Pending'
-          ),
-          isArchived: Boolean(r.is_archived),
-          archivedAt: r.archived_at,
-        }));
-      } catch (e) {
-        console.error('MySQL getClients error:', e);
+        return (rows || []).map((r: any) => this.mapClientRow(r));
+      } catch (e: any) {
+        console.error('[MySQL Error] getClients failed:', {
+          code: e?.code,
+          errno: e?.errno,
+          sqlState: e?.sqlState,
+          message: e?.sqlMessage || e?.message,
+        });
         throw e;
       }
     }
-
 
     if (includeArchived) {
       return this.store.clients;
@@ -583,62 +899,143 @@ class DatabaseManager {
   }
 
   public async getClientById(id: string): Promise<Client | null> {
-    const clients = await this.getClients(true);
-    return clients.find((c) => c.id === id) || null;
+    if (this.ensureMySQLConnection('getClientById') && this.pool) {
+      try {
+        const [rows]: any = await this.pool.query('SELECT * FROM clients WHERE id = ? LIMIT 1', [id]);
+        if (!rows || rows.length === 0) return null;
+        return this.mapClientRow(rows[0]);
+      } catch (e: any) {
+        console.error('[MySQL Error] getClientById failed:', {
+          code: e?.code,
+          errno: e?.errno,
+          sqlState: e?.sqlState,
+          message: e?.sqlMessage || e?.message,
+        });
+        throw e;
+      }
+    }
+
+    return this.store.clients.find((c) => c.id === id) || null;
+  }
+
+  private async generateNextClientIdMySQL(): Promise<string> {
+    if (!this.pool) return `KLY-CLI-${Date.now()}`;
+    let prefix = 'KLY-CLI-';
+    try {
+      const [settingsRows]: any = await this.pool.query(
+        'SELECT client_prefix FROM company_settings WHERE id = 1 LIMIT 1'
+      );
+      if (settingsRows && settingsRows.length > 0 && settingsRows[0].client_prefix) {
+        prefix = String(settingsRows[0].client_prefix);
+      }
+    } catch {
+      // Fallback to default prefix if company_settings row is absent
+    }
+
+    const [rows]: any = await this.pool.query('SELECT client_id FROM clients');
+    let maxNum = 0;
+    for (const r of rows || []) {
+      const val = String(r.client_id || '');
+      const match = val.match(/(\d+)$/);
+      if (match) {
+        const num = parseInt(match[1], 10);
+        if (Number.isFinite(num) && num > maxNum) {
+          maxNum = num;
+        }
+      }
+    }
+    return `${prefix}${String(maxNum + 1).padStart(3, '0')}`;
   }
 
   public async createClient(clientData: Partial<Client>): Promise<Client> {
-    const id = clientData.id || `cli-${Date.now()}`;
-    const nextNum = (await this.getClients(true)).length + 1;
-    const clientId = clientData.clientId || `KLY-CLI-${String(nextNum).padStart(3, '0')}`;
+    const cleanName = String(clientData.name || '').trim();
+    if (!cleanName) {
+      const validationErr: any = new Error('Client or Business Name is required.');
+      validationErr.statusCode = 400;
+      validationErr.userMessage = 'Client or Business Name is required.';
+      throw validationErr;
+    }
+
+    const useMySQL = this.ensureMySQLConnection('createClient');
+    const id =
+      clientData.id || `cli-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    const hasExplicitClientId = Boolean(clientData.clientId && String(clientData.clientId).trim());
+
+    let clientId: string;
+    if (hasExplicitClientId) {
+      clientId = String(clientData.clientId).trim();
+    } else if (useMySQL && this.pool) {
+      clientId = await this.generateNextClientIdMySQL();
+    } else {
+      let maxNum = 0;
+      for (const c of this.store.clients) {
+        const match = String(c.clientId || '').match(/(\d+)$/);
+        if (match) {
+          const n = parseInt(match[1], 10);
+          if (Number.isFinite(n) && n > maxNum) maxNum = n;
+        }
+      }
+      clientId = `${this.store.settings.clientPrefix || 'KLY-CLI-'}${String(maxNum + 1).padStart(3, '0')}`;
+    }
+
     const dateAdded = clientData.dateAdded || new Date().toISOString().split('T')[0];
 
-    const totalBillAmount = Number(clientData.totalBillAmount || 0);
-    const advanceReceived = Number(clientData.advanceReceived || 0);
-    const pendingAmount = clientData.pendingAmount !== undefined
-      ? Number(clientData.pendingAmount)
-      : Math.max(0, totalBillAmount - advanceReceived);
-    const dueDate = clientData.dueDate || undefined;
-    const paymentStatus = clientData.paymentStatus || (
-      pendingAmount === 0 && totalBillAmount > 0
+    const totalBillAmount = toSafeNumber(clientData.totalBillAmount, 0);
+    const advanceReceived = toSafeNumber(clientData.advanceReceived, 0);
+    const pendingAmount =
+      clientData.pendingAmount !== undefined
+        ? toSafeNumber(clientData.pendingAmount, 0)
+        : Math.max(0, totalBillAmount - advanceReceived);
+    const dueDate = clientData.dueDate ? String(clientData.dueDate).trim() : undefined;
+    const paymentStatus =
+      clientData.paymentStatus ||
+      (pendingAmount === 0 && totalBillAmount > 0
         ? 'Paid'
         : advanceReceived > 0
         ? 'Partially Paid'
-        : 'Pending'
-    );
+        : 'Pending');
+
+    const cleanPhone = String(clientData.phone || '').trim();
+    const cleanWhatsapp = String(clientData.whatsapp || '').trim() || cleanPhone;
 
     const newClient: Client = {
       id,
       clientId,
-      name: clientData.name || '',
-      companyName: clientData.companyName || clientData.name || '',
-      contactPerson: clientData.contactPerson || '',
-      phone: clientData.phone || '',
-      whatsapp: clientData.whatsapp || clientData.phone || '',
-      email: clientData.email || '',
-      gstin: clientData.gstin || '',
-      pan: clientData.pan || '',
-      address: clientData.address || '',
-      area: clientData.area || '',
-      city: clientData.city !== undefined ? clientData.city : 'Bhilai',
-      district: clientData.district || '',
-      state: clientData.state !== undefined ? clientData.state : 'Chhattisgarh',
-      pincode: clientData.pincode || '',
-      country: clientData.country || 'India',
-      website: clientData.website || '',
-      industry: clientData.industry || 'Information Technology',
+      name: cleanName,
+      companyName: String(clientData.companyName || '').trim() || cleanName,
+      contactPerson: String(clientData.contactPerson || '').trim(),
+      phone: cleanPhone,
+      whatsapp: cleanWhatsapp,
+      email: String(clientData.email || '').trim(),
+      gstin: String(clientData.gstin || '').trim().toUpperCase(),
+      pan: String(clientData.pan || '').trim().toUpperCase(),
+      address: String(clientData.address || '').trim(),
+      area: String(clientData.area || '').trim(),
+      city:
+        clientData.city !== undefined && clientData.city !== null
+          ? String(clientData.city).trim()
+          : 'Bhilai',
+      district: String(clientData.district || '').trim(),
+      state:
+        clientData.state !== undefined && clientData.state !== null
+          ? String(clientData.state).trim()
+          : 'Chhattisgarh',
+      pincode: String(clientData.pincode || '').trim(),
+      country: String(clientData.country || 'India').trim() || 'India',
+      website: String(clientData.website || '').trim(),
+      industry: String(clientData.industry || 'Information Technology').trim(),
       clientType: clientData.clientType || 'NEW CLIENT',
-      notes: clientData.notes || '',
+      notes: String(clientData.notes || '').trim(),
       dateAdded,
-      lastPurchaseDate: clientData.lastPurchaseDate,
-      nextRenewalDate: clientData.nextRenewalDate,
+      lastPurchaseDate: clientData.lastPurchaseDate ? String(clientData.lastPurchaseDate).trim() : undefined,
+      nextRenewalDate: clientData.nextRenewalDate ? String(clientData.nextRenewalDate).trim() : undefined,
       status: clientData.status || 'Active',
       pipelineStage: clientData.pipelineStage || 'Requirement Received',
-      mapUrl: clientData.mapUrl,
-      assignedTo: clientData.assignedTo || 'Viru Patel',
-      services: clientData.services || [],
-      projectTitle: clientData.projectTitle || '',
-      estimatedValue: clientData.estimatedValue || 0,
+      mapUrl: clientData.mapUrl ? String(clientData.mapUrl).trim() : undefined,
+      assignedTo: String(clientData.assignedTo || 'Viru Patel').trim(),
+      services: Array.isArray(clientData.services) ? clientData.services : [],
+      projectTitle: String(clientData.projectTitle || '').trim(),
+      estimatedValue: toSafeNumber(clientData.estimatedValue, 0),
       totalBillAmount,
       advanceReceived,
       pendingAmount,
@@ -647,59 +1044,81 @@ class DatabaseManager {
       isArchived: false,
     };
 
-    if (this.isMySQLActive && this.pool) {
+    if (useMySQL && this.pool) {
+      const insertSql = `INSERT INTO clients (
+        id, client_id, name, company_name, contact_person, phone, whatsapp, email,
+        gstin, pan, address, area, city, district, state, pincode, country, website,
+        industry, client_type, notes, date_added, last_purchase_date, next_renewal_date,
+        status, pipeline_stage, map_url, assigned_to, services, project_title, estimated_value,
+        total_bill_amount, advance_received, pending_amount, due_date, payment_status, is_archived
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+
+      const buildParams = (clientToInsert: Client) => [
+        clientToInsert.id,
+        clientToInsert.clientId,
+        clientToInsert.name,
+        clientToInsert.companyName,
+        clientToInsert.contactPerson,
+        clientToInsert.phone,
+        clientToInsert.whatsapp,
+        clientToInsert.email,
+        clientToInsert.gstin,
+        clientToInsert.pan,
+        clientToInsert.address,
+        clientToInsert.area,
+        clientToInsert.city,
+        clientToInsert.district,
+        clientToInsert.state,
+        clientToInsert.pincode,
+        clientToInsert.country,
+        clientToInsert.website,
+        clientToInsert.industry,
+        clientToInsert.clientType,
+        clientToInsert.notes,
+        clientToInsert.dateAdded,
+        clientToInsert.lastPurchaseDate || null,
+        clientToInsert.nextRenewalDate || null,
+        clientToInsert.status,
+        clientToInsert.pipelineStage,
+        clientToInsert.mapUrl || null,
+        clientToInsert.assignedTo,
+        JSON.stringify(clientToInsert.services || []),
+        clientToInsert.projectTitle,
+        clientToInsert.estimatedValue,
+        clientToInsert.totalBillAmount || 0,
+        clientToInsert.advanceReceived || 0,
+        clientToInsert.pendingAmount || 0,
+        clientToInsert.dueDate || null,
+        clientToInsert.paymentStatus || 'Pending',
+        0,
+      ];
+
       try {
-        await this.pool.query(
-          `INSERT INTO clients (
-            id, client_id, name, company_name, contact_person, phone, whatsapp, email,
-            gstin, pan, address, area, city, district, state, pincode, country, website,
-            industry, client_type, notes, date_added, last_purchase_date, next_renewal_date,
-            status, pipeline_stage, map_url, assigned_to, services, project_title, estimated_value,
-            total_bill_amount, advance_received, pending_amount, due_date, payment_status, is_archived
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            newClient.id,
-            newClient.clientId,
-            newClient.name,
-            newClient.companyName,
-            newClient.contactPerson,
-            newClient.phone,
-            newClient.whatsapp,
-            newClient.email,
-            newClient.gstin,
-            newClient.pan,
-            newClient.address,
-            newClient.area,
-            newClient.city,
-            newClient.district,
-            newClient.state,
-            newClient.pincode,
-            newClient.country,
-            newClient.website,
-            newClient.industry,
-            newClient.clientType,
-            newClient.notes,
-            newClient.dateAdded,
-            newClient.lastPurchaseDate || null,
-            newClient.nextRenewalDate || null,
-            newClient.status,
-            newClient.pipelineStage,
-            newClient.mapUrl || null,
-            newClient.assignedTo,
-            JSON.stringify(newClient.services || []),
-            newClient.projectTitle,
-            newClient.estimatedValue,
-            newClient.totalBillAmount || 0,
-            newClient.advanceReceived || 0,
-            newClient.pendingAmount || 0,
-            newClient.dueDate || null,
-            newClient.paymentStatus || 'Pending',
-            0,
-          ]
-        );
+        await this.pool.query(insertSql, buildParams(newClient));
         return newClient;
-      } catch (err) {
-        console.error('MySQL insert client error:', err);
+      } catch (err: any) {
+        // Retry once with regenerated clientId on concurrent ER_DUP_ENTRY if clientId was auto-generated
+        if (err?.code === 'ER_DUP_ENTRY' && !hasExplicitClientId) {
+          try {
+            newClient.clientId = await this.generateNextClientIdMySQL();
+            await this.pool.query(insertSql, buildParams(newClient));
+            return newClient;
+          } catch (retryErr: any) {
+            console.error('[MySQL Error] createClient retry failed:', {
+              code: retryErr?.code,
+              errno: retryErr?.errno,
+              sqlState: retryErr?.sqlState,
+              message: retryErr?.sqlMessage || retryErr?.message,
+            });
+            throw retryErr;
+          }
+        }
+        console.error('[MySQL Error] createClient failed:', {
+          code: err?.code,
+          errno: err?.errno,
+          sqlState: err?.sqlState,
+          message: err?.sqlMessage || err?.message,
+        });
         throw err;
       }
     }
@@ -710,30 +1129,81 @@ class DatabaseManager {
   }
 
   public async updateClient(id: string, updates: Partial<Client>): Promise<Client | null> {
+    const useMySQL = this.ensureMySQLConnection('updateClient');
     const existing = await this.getClientById(id);
     if (!existing) return null;
 
-    const totalBillAmount = updates.totalBillAmount !== undefined
-      ? Number(updates.totalBillAmount)
-      : Number(existing.totalBillAmount || 0);
-    const advanceReceived = updates.advanceReceived !== undefined
-      ? Number(updates.advanceReceived)
-      : Number(existing.advanceReceived || 0);
-    const pendingAmount = updates.pendingAmount !== undefined
-      ? Number(updates.pendingAmount)
-      : Math.max(0, totalBillAmount - advanceReceived);
-    const dueDate = updates.dueDate !== undefined ? updates.dueDate : existing.dueDate;
-    const paymentStatus = updates.paymentStatus || (
-      pendingAmount === 0 && totalBillAmount > 0
+    if (updates.name !== undefined && !String(updates.name).trim()) {
+      const validationErr: any = new Error('Client or Business Name cannot be empty.');
+      validationErr.statusCode = 400;
+      validationErr.userMessage = 'Client or Business Name cannot be empty.';
+      throw validationErr;
+    }
+
+    const totalBillAmount =
+      updates.totalBillAmount !== undefined
+        ? toSafeNumber(updates.totalBillAmount, 0)
+        : toSafeNumber(existing.totalBillAmount, 0);
+    const advanceReceived =
+      updates.advanceReceived !== undefined
+        ? toSafeNumber(updates.advanceReceived, 0)
+        : toSafeNumber(existing.advanceReceived, 0);
+    const pendingAmount =
+      updates.pendingAmount !== undefined
+        ? toSafeNumber(updates.pendingAmount, 0)
+        : Math.max(0, totalBillAmount - advanceReceived);
+    const dueDate =
+      updates.dueDate !== undefined
+        ? updates.dueDate
+          ? String(updates.dueDate).trim()
+          : undefined
+        : existing.dueDate;
+    const paymentStatus =
+      updates.paymentStatus ||
+      (pendingAmount === 0 && totalBillAmount > 0
         ? 'Paid'
         : advanceReceived > 0
         ? 'Partially Paid'
-        : 'Pending'
-    );
+        : 'Pending');
 
     const updated: Client = {
       ...existing,
       ...updates,
+      name: updates.name !== undefined ? String(updates.name).trim() : existing.name,
+      companyName:
+        updates.companyName !== undefined
+          ? String(updates.companyName).trim()
+          : existing.companyName,
+      contactPerson:
+        updates.contactPerson !== undefined
+          ? String(updates.contactPerson).trim()
+          : existing.contactPerson,
+      phone: updates.phone !== undefined ? String(updates.phone).trim() : existing.phone,
+      whatsapp:
+        updates.whatsapp !== undefined ? String(updates.whatsapp).trim() : existing.whatsapp,
+      email: updates.email !== undefined ? String(updates.email).trim() : existing.email,
+      gstin:
+        updates.gstin !== undefined
+          ? String(updates.gstin).trim().toUpperCase()
+          : existing.gstin,
+      pan:
+        updates.pan !== undefined ? String(updates.pan).trim().toUpperCase() : existing.pan,
+      city: updates.city !== undefined ? String(updates.city).trim() : existing.city,
+      district:
+        updates.district !== undefined ? String(updates.district).trim() : existing.district,
+      state: updates.state !== undefined ? String(updates.state).trim() : existing.state,
+      pincode:
+        updates.pincode !== undefined ? String(updates.pincode).trim() : existing.pincode,
+      services:
+        updates.services !== undefined
+          ? Array.isArray(updates.services)
+            ? updates.services
+            : existing.services || []
+          : existing.services || [],
+      estimatedValue:
+        updates.estimatedValue !== undefined
+          ? toSafeNumber(updates.estimatedValue, 0)
+          : toSafeNumber(existing.estimatedValue, 0),
       totalBillAmount,
       advanceReceived,
       pendingAmount,
@@ -741,7 +1211,7 @@ class DatabaseManager {
       paymentStatus,
     };
 
-    if (this.isMySQLActive && this.pool) {
+    if (useMySQL && this.pool) {
       try {
         await this.pool.query(
           `UPDATE clients SET
@@ -794,12 +1264,16 @@ class DatabaseManager {
           ]
         );
         return updated;
-      } catch (e) {
-        console.error('MySQL update client error:', e);
+      } catch (e: any) {
+        console.error('[MySQL Error] updateClient failed:', {
+          code: e?.code,
+          errno: e?.errno,
+          sqlState: e?.sqlState,
+          message: e?.sqlMessage || e?.message,
+        });
         throw e;
       }
     }
-
 
     this.store.clients = this.store.clients.map((c) => (c.id === id ? updated : c));
     this.persistStore();
@@ -829,7 +1303,7 @@ class DatabaseManager {
   }
 
   public async deleteClient(id: string): Promise<boolean> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('deleteClient') && this.pool) {
       const conn = await this.pool.getConnection();
       try {
         await conn.beginTransaction();
@@ -842,9 +1316,14 @@ class DatabaseManager {
         await conn.query('DELETE FROM clients WHERE id = ?', [id]);
         await conn.commit();
         return true;
-      } catch (e) {
+      } catch (e: any) {
         await conn.rollback();
-        console.error('MySQL delete client error:', e);
+        console.error('[MySQL Error] deleteClient failed:', {
+          code: e?.code,
+          errno: e?.errno,
+          sqlState: e?.sqlState,
+          message: e?.sqlMessage || e?.message,
+        });
         throw e;
       } finally {
         conn.release();
@@ -866,7 +1345,7 @@ class DatabaseManager {
   // PURCHASES (PROJECTS / SERVICES) CRUD
   // -------------------------------------------------------------
   public async getPurchases(): Promise<PurchaseRecord[]> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         const [rows]: any = await this.pool.query('SELECT * FROM purchases ORDER BY purchase_date DESC');
         return rows.map((r: any) => ({
@@ -936,7 +1415,7 @@ class DatabaseManager {
       notes: data.notes || '',
     };
 
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query(
           `INSERT INTO purchases (
@@ -991,7 +1470,7 @@ class DatabaseManager {
     if (!existing) return null;
     const updated = { ...existing, ...updates };
 
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query(
           `UPDATE purchases SET
@@ -1030,7 +1509,7 @@ class DatabaseManager {
   }
 
   public async deletePurchase(id: string): Promise<boolean> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query('DELETE FROM purchases WHERE id = ?', [id]);
         return true;
@@ -1050,7 +1529,7 @@ class DatabaseManager {
   // QUOTATIONS CRUD
   // -------------------------------------------------------------
   public async getQuotations(): Promise<Quotation[]> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         const [rows]: any = await this.pool.query('SELECT * FROM quotations ORDER BY quotation_date DESC');
         return rows.map((r: any) => ({
@@ -1124,7 +1603,7 @@ class DatabaseManager {
       terms: data.terms || this.store.settings.quotationTerms || [],
     };
 
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query(
           `INSERT INTO quotations (
@@ -1180,7 +1659,7 @@ class DatabaseManager {
     if (!existing) return null;
     const updated = { ...existing, ...updates };
 
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query(
           `UPDATE quotations SET
@@ -1216,7 +1695,7 @@ class DatabaseManager {
   }
 
   public async deleteQuotation(id: string): Promise<boolean> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query('DELETE FROM quotations WHERE id = ?', [id]);
         return true;
@@ -1236,7 +1715,7 @@ class DatabaseManager {
   // INVOICES CRUD
   // -------------------------------------------------------------
   public async getInvoices(): Promise<Invoice[]> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         const [rows]: any = await this.pool.query('SELECT * FROM invoices ORDER BY invoice_date DESC');
         return rows.map((r: any) => ({
@@ -1316,7 +1795,7 @@ class DatabaseManager {
       notes: data.notes || '',
     };
 
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query(
           `INSERT INTO invoices (
@@ -1374,7 +1853,7 @@ class DatabaseManager {
     if (!existing) return null;
     const updated = { ...existing, ...updates };
 
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query(
           `UPDATE invoices SET
@@ -1396,7 +1875,7 @@ class DatabaseManager {
   }
 
   public async deleteInvoice(id: string): Promise<boolean> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query('DELETE FROM invoices WHERE id = ?', [id]);
         return true;
@@ -1416,7 +1895,7 @@ class DatabaseManager {
   // PAYMENTS CRUD
   // -------------------------------------------------------------
   public async getPayments(): Promise<PaymentRecord[]> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         const [rows]: any = await this.pool.query('SELECT * FROM payments ORDER BY payment_date DESC');
         return rows.map((r: any) => ({
@@ -1464,7 +1943,7 @@ class DatabaseManager {
       againstTitle: data.againstTitle || '',
     };
 
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       const conn = await this.pool.getConnection();
       try {
         await conn.beginTransaction();
@@ -1556,7 +2035,7 @@ class DatabaseManager {
   }
 
   public async deletePayment(id: string): Promise<boolean> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query('DELETE FROM payments WHERE id = ?', [id]);
         return true;
@@ -1576,7 +2055,7 @@ class DatabaseManager {
   // RENEWALS CRUD
   // -------------------------------------------------------------
   public async getRenewals(): Promise<RenewalRecord[]> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         const [rows]: any = await this.pool.query('SELECT * FROM renewals ORDER BY renewal_date ASC');
         return rows.map((r: any) => ({
@@ -1623,7 +2102,7 @@ class DatabaseManager {
       lastReminderSentDate: data.lastReminderSentDate,
     };
 
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query(
           `INSERT INTO renewals (
@@ -1667,7 +2146,7 @@ class DatabaseManager {
     if (!existing) return null;
     const updated = { ...existing, ...updates };
 
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query(
           `UPDATE renewals SET
@@ -1700,7 +2179,7 @@ class DatabaseManager {
   }
 
   public async deleteRenewal(id: string): Promise<boolean> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query('DELETE FROM renewals WHERE id = ?', [id]);
         return true;
@@ -1720,7 +2199,7 @@ class DatabaseManager {
   // EXPENSES CRUD
   // -------------------------------------------------------------
   public async getExpenses(): Promise<ExpenseRecord[]> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         const [rows]: any = await this.pool.query('SELECT * FROM expenses ORDER BY date DESC');
         return rows.map((r: any) => ({
@@ -1772,7 +2251,7 @@ class DatabaseManager {
       notes: data.notes,
     };
 
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query(
           `INSERT INTO expenses (
@@ -1813,7 +2292,7 @@ class DatabaseManager {
     if (!existing) return null;
     const updated = { ...existing, ...updates };
 
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query(
           `UPDATE expenses SET
@@ -1846,7 +2325,7 @@ class DatabaseManager {
   }
 
   public async deleteExpense(id: string): Promise<boolean> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query('DELETE FROM expenses WHERE id = ?', [id]);
         return true;
@@ -1866,7 +2345,7 @@ class DatabaseManager {
   // DIGITAL ASSETS CRUD
   // -------------------------------------------------------------
   public async getDigitalAssets(): Promise<DigitalAsset[]> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         const [rows]: any = await this.pool.query('SELECT * FROM digital_assets ORDER BY renewal_date ASC');
         return rows.map((r: any) => ({
@@ -1914,7 +2393,7 @@ class DatabaseManager {
       notes: data.notes,
     };
 
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query(
           `INSERT INTO digital_assets (
@@ -1955,7 +2434,7 @@ class DatabaseManager {
     if (!existing) return null;
     const updated = { ...existing, ...updates };
 
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query(
           `UPDATE digital_assets SET
@@ -1988,7 +2467,7 @@ class DatabaseManager {
   }
 
   public async deleteDigitalAsset(id: string): Promise<boolean> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query('DELETE FROM digital_assets WHERE id = ?', [id]);
         return true;
@@ -2008,7 +2487,7 @@ class DatabaseManager {
   // COMPANY SETTINGS CRUD
   // -------------------------------------------------------------
   public async getSettings(): Promise<CompanySettings> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         const [rows]: any = await this.pool.query('SELECT * FROM company_settings WHERE id = 1');
         if (rows && rows.length > 0) {
@@ -2059,9 +2538,10 @@ class DatabaseManager {
   }
 
   public async updateSettings(updates: Partial<CompanySettings>): Promise<CompanySettings> {
-    const updated = { ...this.store.settings, ...updates };
+    const current = await this.getSettings();
+    const updated = { ...current, ...updates };
 
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query(
           `INSERT INTO company_settings (
@@ -2133,7 +2613,7 @@ class DatabaseManager {
   // ACTIVITY LOGS
   // -------------------------------------------------------------
   public async getLogs(): Promise<ActivityLog[]> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         const [rows]: any = await this.pool.query('SELECT * FROM activity_logs ORDER BY created_at DESC LIMIT 200');
         return rows.map((r: any) => ({
@@ -2168,7 +2648,7 @@ class DatabaseManager {
       entityId: data.entityId,
     };
 
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query(
           `INSERT INTO activity_logs (id, timestamp, action, details, user_name, entity_type, entity_id)
@@ -2219,7 +2699,7 @@ class DatabaseManager {
   public async importAll(data: any): Promise<boolean> {
     if (!data || typeof data !== 'object') return false;
 
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       const conn = await this.pool.getConnection();
       try {
         await conn.beginTransaction();
@@ -2287,7 +2767,7 @@ class DatabaseManager {
   }
 
   public async purgeAllBusinessData(): Promise<void> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       const conn = await this.pool.getConnection();
       try {
         await conn.beginTransaction();
@@ -2341,7 +2821,7 @@ class DatabaseManager {
     const clean = (identifier || '').trim().toLowerCase();
     if (!clean) return null;
 
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         const [rows]: any = await this.pool.query(
           'SELECT id, name, email, password_hash, role, status FROM users WHERE LOWER(email) = ? OR id = ? OR LOWER(name) = ? LIMIT 1',
@@ -2367,7 +2847,7 @@ class DatabaseManager {
 
   public async updateUserPassword(email: string, passwordHash: string): Promise<boolean> {
     const clean = (email || '').trim().toLowerCase();
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query(
           'UPDATE users SET password_hash = ?, updated_at = NOW() WHERE LOWER(email) = ?',
@@ -2398,7 +2878,7 @@ class DatabaseManager {
     ipAddress?: string;
     userAgent?: string;
   }): Promise<void> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query(
           `INSERT INTO user_sessions (id, user_id, token_hash, ip_address, user_agent, expires_at)
@@ -2440,7 +2920,7 @@ class DatabaseManager {
   }
 
   public async getSessionByTokenHash(tokenHash: string): Promise<any | null> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         const [rows]: any = await this.pool.query(
           `SELECT s.id as session_id, s.expires_at, s.user_id, u.name, u.email, u.role, u.status
@@ -2482,7 +2962,7 @@ class DatabaseManager {
   }
 
   public async deleteSessionByTokenHash(tokenHash: string): Promise<void> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query('DELETE FROM user_sessions WHERE token_hash = ?', [tokenHash]);
       } catch (e) {
@@ -2497,7 +2977,7 @@ class DatabaseManager {
   }
 
   public async deleteSessionsByUserId(userId: string): Promise<void> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query('DELETE FROM user_sessions WHERE user_id = ?', [userId]);
       } catch (e) {
@@ -2517,7 +2997,7 @@ class DatabaseManager {
     expiresAt: Date
   ): Promise<void> {
     const clean = (email || '').trim().toLowerCase();
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query('UPDATE password_resets SET used = 1 WHERE LOWER(email) = ?', [clean]);
         await this.pool.query(
@@ -2552,7 +3032,7 @@ class DatabaseManager {
   }
 
   public async getPasswordResetByTokenHash(tokenHash: string): Promise<any | null> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         const [rows]: any = await this.pool.query(
           'SELECT id, email, token_hash, expires_at, used FROM password_resets WHERE token_hash = ? AND used = 0 AND expires_at > NOW() LIMIT 1',
@@ -2578,7 +3058,7 @@ class DatabaseManager {
   }
 
   public async markPasswordResetUsed(id: number): Promise<void> {
-    if (this.isMySQLActive && this.pool) {
+    if (this.ensureMySQLConnection('database operation') && this.pool) {
       try {
         await this.pool.query('UPDATE password_resets SET used = 1 WHERE id = ?', [id]);
       } catch (e) {

@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express';
 import crypto from 'crypto';
-import { db } from './db';
+import { db, logAndMapDatabaseError } from './db';
 import {
   authenticateUser,
   requireRoles,
@@ -436,7 +436,8 @@ apiRouter.get('/clients', authenticateUser, async (req: AuthenticatedRequest, re
     const clients = await db.getClients(includeArchived);
     res.json({ success: true, clients });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    const mapped = logAndMapDatabaseError(err, 'GET /api/clients', 'Failed to retrieve clients from database.');
+    res.status(mapped.statusCode).json({ success: false, error: mapped.userMessage, code: mapped.code });
   }
 });
 
@@ -448,44 +449,70 @@ apiRouter.get('/clients/:id', authenticateUser, async (req: AuthenticatedRequest
     }
     res.json({ success: true, client });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    const mapped = logAndMapDatabaseError(err, 'GET /api/clients/:id', 'Failed to retrieve client from database.');
+    res.status(mapped.statusCode).json({ success: false, error: mapped.userMessage, code: mapped.code });
   }
 });
 
 apiRouter.post('/clients', authenticateUser, async (req: AuthenticatedRequest, res: Response) => {
   try {
+    const name = String(req.body?.name || '').trim();
+    if (!name) {
+      return res.status(400).json({
+        success: false,
+        error: 'Client or Business Name is required.',
+      });
+    }
+
     const client = await db.createClient(req.body);
-    await db.createLog({
-      action: 'Client Created',
-      details: `Created client ${client.name} (${client.clientId})`,
-      userName: req.user?.name,
-      userRole: req.user?.role,
-      entityType: 'Client',
-      entityId: client.id,
-    });
+    try {
+      await db.createLog({
+        action: 'Client Created',
+        details: `Created client ${client.name} (${client.clientId})`,
+        userName: req.user?.name,
+        userRole: req.user?.role,
+        entityType: 'Client',
+        entityId: client.id,
+      });
+    } catch (logErr: any) {
+      console.warn('[Audit Log] Non-fatal error logging client creation:', logErr?.message || logErr);
+    }
     res.status(201).json({ success: true, client });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    const mapped = logAndMapDatabaseError(err, 'POST /api/clients', 'Failed to save client to database.');
+    res.status(mapped.statusCode).json({ success: false, error: mapped.userMessage, code: mapped.code });
   }
 });
 
 apiRouter.put('/clients/:id', authenticateUser, async (req: AuthenticatedRequest, res: Response) => {
   try {
+    if (req.body?.name !== undefined && !String(req.body.name).trim()) {
+      return res.status(400).json({
+        success: false,
+        error: 'Client or Business Name cannot be empty.',
+      });
+    }
+
     const client = await db.updateClient(req.params.id, req.body);
     if (!client) {
       return res.status(404).json({ success: false, error: 'Client not found' });
     }
-    await db.createLog({
-      action: 'Client Updated',
-      details: `Updated details for ${client.name} (${client.clientId})`,
-      userName: req.user?.name,
-      userRole: req.user?.role,
-      entityType: 'Client',
-      entityId: client.id,
-    });
+    try {
+      await db.createLog({
+        action: 'Client Updated',
+        details: `Updated details for ${client.name} (${client.clientId})`,
+        userName: req.user?.name,
+        userRole: req.user?.role,
+        entityType: 'Client',
+        entityId: client.id,
+      });
+    } catch (logErr: any) {
+      console.warn('[Audit Log] Non-fatal error logging client update:', logErr?.message || logErr);
+    }
     res.json({ success: true, client });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    const mapped = logAndMapDatabaseError(err, 'PUT /api/clients/:id', 'Failed to update client in database.');
+    res.status(mapped.statusCode).json({ success: false, error: mapped.userMessage, code: mapped.code });
   }
 });
 
@@ -497,7 +524,8 @@ apiRouter.post('/clients/:id/archive', authenticateUser, async (req: Authenticat
     }
     res.json({ success: true, message: 'Client archived' });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    const mapped = logAndMapDatabaseError(err, 'POST /api/clients/:id/archive', 'Failed to archive client.');
+    res.status(mapped.statusCode).json({ success: false, error: mapped.userMessage, code: mapped.code });
   }
 });
 
@@ -509,7 +537,8 @@ apiRouter.post('/clients/:id/restore', authenticateUser, async (req: Authenticat
     }
     res.json({ success: true, message: 'Client restored' });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    const mapped = logAndMapDatabaseError(err, 'POST /api/clients/:id/restore', 'Failed to restore client.');
+    res.status(mapped.statusCode).json({ success: false, error: mapped.userMessage, code: mapped.code });
   }
 });
 
@@ -522,7 +551,8 @@ apiRouter.delete(
       const success = await db.deleteClient(req.params.id);
       res.json({ success, message: 'Client and associated records deleted' });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      const mapped = logAndMapDatabaseError(err, 'DELETE /api/clients/:id', 'Failed to delete client.');
+      res.status(mapped.statusCode).json({ success: false, error: mapped.userMessage, code: mapped.code });
     }
   }
 );

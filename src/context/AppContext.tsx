@@ -57,8 +57,13 @@ interface AppContextType {
   updateCompanySettings: (settings: Partial<CompanySettings>) => void;
 
   clients: Client[];
-  addClient: (client: Omit<Client, 'id' | 'clientId' | 'dateAdded'>) => Client;
-  updateClient: (id: string, updates: Partial<Client>) => void;
+  addClient: (
+    client: Omit<Client, 'id' | 'clientId' | 'dateAdded'>
+  ) => Promise<{ ok: true; client: Client } | { ok: false; error: string }>;
+  updateClient: (
+    id: string,
+    updates: Partial<Client>
+  ) => Promise<{ ok: true; client: Client } | { ok: false; error: string }>;
   deleteClient: (id: string) => void;
   archiveClient: (id: string) => void;
   restoreClient: (id: string) => void;
@@ -439,53 +444,71 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   // --------------------------------------------------------------------------
   // CLIENTS
   // --------------------------------------------------------------------------
-  const addClient = (clientData: Omit<Client, 'id' | 'clientId' | 'dateAdded'>): Client => {
+  const addClient = async (
+    clientData: Omit<Client, 'id' | 'clientId' | 'dateAdded'>
+  ): Promise<{ ok: true; client: Client } | { ok: false; error: string }> => {
     const dateAdded = new Date().toISOString().split('T')[0];
-    const nextNumber = clients.length + 1;
-    const clientId = `${companySettings.clientPrefix || 'KLY-CLI-'}${String(nextNumber).padStart(3, '0')}`;
-    const newClient: Client = {
+    const payload: Partial<Client> = {
       ...clientData,
-      id: `cli-${Date.now()}`,
-      clientId,
       dateAdded,
       clientType: clientData.clientType || 'NEW CLIENT',
     };
 
-    setClients((prev) => [newClient, ...prev]);
-
-    api.createClient(newClient)
-      .then((res) => {
-        if (res.client) {
-          setClients((prev) => prev.map((c) => (c.id === newClient.id ? res.client : c)));
-        }
-        showToast(`Client "${newClient.name}" saved to database.`, 'success');
-        refreshDbStatus();
-      })
-      .catch((err) => {
-        console.error('Failed to save client to database:', err);
-        showToast('Error saving client to database.', 'error');
-      });
-
-    logActivity('Client Created', `Created client ${newClient.name} (${newClient.clientId})`, 'Client', newClient.id);
-    return newClient;
+    try {
+      const res = await api.createClient(payload);
+      const savedClient = res.client;
+      setClients((prev) => [savedClient, ...prev]);
+      showToast(`Client "${savedClient.name}" saved to database.`, 'success');
+      refreshDbStatus();
+      logActivity(
+        'Client Created',
+        `Created client ${savedClient.name} (${savedClient.clientId})`,
+        'Client',
+        savedClient.id
+      );
+      return { ok: true, client: savedClient };
+    } catch (err: any) {
+      const message = err?.message || 'Error saving client to database.';
+      console.error('Failed to save client to database:', err);
+      showToast(message, 'error');
+      return { ok: false, error: message };
+    }
   };
 
-  const updateClient = (id: string, updates: Partial<Client>) => {
-    setClients((prev) =>
-      prev.map((c) => (c.id === id ? { ...c, ...updates } : c))
-    );
-    api.updateClient(id, updates)
-      .then(() => {
-        showToast('Client updated in database.', 'success');
-        refreshDbStatus();
-      })
-      .catch((err) => {
-        console.error('Failed to update client in database:', err);
-        showToast('Error updating client in database.', 'error');
-      });
+  const updateClient = async (
+    id: string,
+    updates: Partial<Client>
+  ): Promise<{ ok: true; client: Client } | { ok: false; error: string }> => {
+    const previousClients = clients;
+    const existingClient = clients.find((c) => c.id === id);
 
-    const client = clients.find((c) => c.id === id);
-    logActivity('Client Updated', `Updated details for ${client ? client.name : id}`, 'Client', id);
+    setClients((prev) => prev.map((c) => (c.id === id ? { ...c, ...updates } : c)));
+
+    try {
+      const res = await api.updateClient(id, updates);
+      const updatedClient = res.client;
+      if (updatedClient) {
+        setClients((prev) => prev.map((c) => (c.id === id ? updatedClient : c)));
+      }
+      showToast('Client updated in database.', 'success');
+      refreshDbStatus();
+      logActivity(
+        'Client Updated',
+        `Updated details for ${updatedClient?.name || existingClient?.name || id}`,
+        'Client',
+        id
+      );
+      return {
+        ok: true,
+        client: updatedClient || ({ ...existingClient, ...updates } as Client),
+      };
+    } catch (err: any) {
+      setClients(previousClients);
+      const message = err?.message || 'Error updating client in database.';
+      console.error('Failed to update client in database:', err);
+      showToast(message, 'error');
+      return { ok: false, error: message };
+    }
   };
 
   const archiveClient = (id: string) => {
