@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Settings,
   Building2,
@@ -21,6 +21,8 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { CompanySettings, UserRole } from '../../types';
+import { initialCompanySettings } from '../../context/initialData';
+import { cleanTermText, isDuplicateTerm, normalizeTermKey } from '../../utils/formatters';
 
 export const SettingsView: React.FC = () => {
   const {
@@ -40,10 +42,57 @@ export const SettingsView: React.FC = () => {
   const [formData, setFormData] = useState<CompanySettings>(companySettings);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [importError, setImportError] = useState('');
+  const [newTermInput, setNewTermInput] = useState('');
+  const [termError, setTermError] = useState('');
+
+  useEffect(() => {
+    setFormData(companySettings);
+  }, [companySettings]);
+
+  const predefinedTermsPool = Array.from(
+    new Set([
+      ...initialCompanySettings.quotationTerms,
+      'All deliverables are subject to Klyia Technology service level agreements.',
+    ])
+  );
+
+  const handleAddTerm = (candidate: string) => {
+    const cleaned = cleanTermText(candidate);
+    if (!cleaned) {
+      setTermError('Please enter a valid term & condition before adding.');
+      return;
+    }
+    if (isDuplicateTerm(formData.quotationTerms, cleaned)) {
+      setTermError('This term & condition already exists. Duplicate terms are not allowed.');
+      return;
+    }
+    setTermError('');
+    setFormData((prev) => ({
+      ...prev,
+      quotationTerms: [...prev.quotationTerms, cleaned],
+    }));
+    setNewTermInput('');
+  };
 
   // Handle company setting updates
   const handleSaveSettings = (e: React.FormEvent) => {
     e.preventDefault();
+    if (activeTab === 'terms') {
+      const seen = new Set<string>();
+      for (const term of formData.quotationTerms) {
+        const key = normalizeTermKey(term);
+        if (!key) {
+          setTermError('Empty terms are not allowed. Please fill or remove blank entries before saving.');
+          return;
+        }
+        if (seen.has(key)) {
+          setTermError('Duplicate Terms & Conditions found. Please remove or edit duplicate entries before saving.');
+          return;
+        }
+        seen.add(key);
+      }
+      setTermError('');
+    }
     updateCompanySettings(formData);
     setSaveSuccess(true);
     setTimeout(() => setSaveSuccess(false), 2500);
@@ -477,6 +526,13 @@ export const SettingsView: React.FC = () => {
             </p>
           </div>
 
+          {termError && (
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-medium flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>{termError}</span>
+            </div>
+          )}
+
           <div className="space-y-2.5">
             {formData.quotationTerms.map((term, index) => (
               <div key={index} className="flex items-start gap-2">
@@ -487,9 +543,15 @@ export const SettingsView: React.FC = () => {
                   rows={2}
                   value={term}
                   onChange={(e) => {
+                    const updatedVal = e.target.value;
                     const copy = [...formData.quotationTerms];
-                    copy[index] = e.target.value;
+                    copy[index] = updatedVal;
                     setFormData({ ...formData, quotationTerms: copy });
+                    if (isDuplicateTerm(copy, updatedVal, index)) {
+                      setTermError('This term & condition already exists. Duplicate terms are not allowed.');
+                    } else {
+                      setTermError('');
+                    }
                   }}
                   className="flex-1 px-3 py-1.5 text-xs rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-cyan-500"
                 />
@@ -498,30 +560,68 @@ export const SettingsView: React.FC = () => {
                   onClick={() => {
                     const copy = formData.quotationTerms.filter((_, i) => i !== index);
                     setFormData({ ...formData, quotationTerms: copy });
+                    setTermError('');
                   }}
                   className="p-2 text-slate-400 hover:text-rose-600 cursor-pointer"
+                  title="Remove term"
                 >
                   <Trash2 className="w-4 h-4" />
                 </button>
               </div>
             ))}
 
-            <button
-              type="button"
-              onClick={() => {
-                setFormData({
-                  ...formData,
-                  quotationTerms: [
-                    ...formData.quotationTerms,
-                    'All deliverables are subject to Klyia Technology service level agreements.',
-                  ],
-                });
-              }}
-              className="px-3 py-1.5 text-xs font-semibold text-cyan-700 bg-cyan-50 hover:bg-cyan-100 rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Add Another Term
-            </button>
+            {/* Add Manual Term */}
+            <div className="pt-3 border-t border-slate-100 space-y-3">
+              <label className="block text-xs font-semibold text-slate-700">
+                Add New Term & Condition
+              </label>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  value={newTermInput}
+                  onChange={(e) => {
+                    setNewTermInput(e.target.value);
+                    if (termError) setTermError('');
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleAddTerm(newTermInput);
+                    }
+                  }}
+                  placeholder="Enter a new term & condition..."
+                  className="flex-1 px-3 py-2 text-xs rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleAddTerm(newTermInput)}
+                  className="px-4 py-2 text-xs font-semibold text-cyan-700 bg-cyan-50 hover:bg-cyan-100 border border-cyan-200 rounded-xl flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add Term
+                </button>
+              </div>
+
+              {/* Predefined Terms */}
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-semibold text-slate-500 block">
+                  Quick-Add Predefined Terms:
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {predefinedTermsPool.map((preset, i) => (
+                    <button
+                      key={i}
+                      type="button"
+                      onClick={() => handleAddTerm(preset)}
+                      className="text-left px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-slate-50 hover:bg-cyan-50 hover:text-cyan-800 border border-slate-200 rounded-lg transition-colors cursor-pointer"
+                      title={preset}
+                    >
+                      + {preset.length > 62 ? `${preset.slice(0, 62)}...` : preset}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
           </div>
 
           <div className="pt-4 border-t border-slate-200 flex justify-end">

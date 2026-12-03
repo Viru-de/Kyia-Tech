@@ -25,7 +25,9 @@ export const ReceiptDocumentModal: React.FC<ReceiptDocumentModalProps> = ({
   const fin = client ? getClientFinancials(client.id) : null;
 
   const handlePrint = () => {
-    window.print();
+    requestAnimationFrame(() => {
+      window.print();
+    });
   };
 
   const handleSendWhatsApp = () => {
@@ -56,6 +58,7 @@ Best regards,
       isOpen={isOpen}
       onClose={onClose}
       maxWidth="3xl"
+      printable
       title={`Payment Receipt — ${payment.receiptNo}`}
       subtitle="Official acknowledgement of funds received"
       headerActions={
@@ -140,7 +143,7 @@ Best regards,
           </div>
 
           {/* Receipt Info Grid */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-4 rounded-xl bg-slate-50 border border-slate-200">
+          <div className="grid grid-cols-1 sm:grid-cols-2 print:grid-cols-2 gap-4 p-4 rounded-xl bg-slate-50 border border-slate-200 print-avoid-break">
             <div>
               <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider block mb-1">
                 Received With Thanks From:

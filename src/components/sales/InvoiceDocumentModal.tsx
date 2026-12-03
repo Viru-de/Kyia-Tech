@@ -22,7 +22,9 @@ export const InvoiceDocumentModal: React.FC<InvoiceDocumentModalProps> = ({
   if (!isOpen || !invoice) return null;
 
   const handlePrint = () => {
-    window.print();
+    requestAnimationFrame(() => {
+      window.print();
+    });
   };
 
   const handleSendWhatsApp = () => {
@@ -55,6 +57,7 @@ Best regards,
       isOpen={isOpen}
       onClose={onClose}
       maxWidth="4xl"
+      printable
       title={`Tax Invoice — ${invoice.invoiceNumber}`}
       subtitle="Standard GST Tax Invoice formatted for A4 printing and PDF export"
       headerActions={
@@ -82,7 +85,7 @@ Best regards,
 
         <div className="relative z-10 space-y-6">
           {/* Header */}
-          <div className="flex flex-col sm:flex-row justify-between items-start gap-6 border-b-2 border-slate-900 pb-6">
+          <div className="flex flex-col sm:flex-row print:flex-row justify-between items-start gap-6 border-b-2 border-slate-900 pb-6">
             <div>
               <div className="flex items-center gap-2">
                 <div className="w-8 h-8 rounded-lg bg-slate-950 text-white flex items-center justify-center font-black text-xs">
@@ -96,8 +99,11 @@ Best regards,
                 {companySettings.tagline}
               </p>
               <div className="text-[11px] text-slate-600 mt-2 space-y-0.5">
-                <p>{companySettings.address}, {companySettings.area}</p>
-                <p>{companySettings.city}, {companySettings.state} - {companySettings.pincode}</p>
+                <p>{[companySettings.address, companySettings.area].filter(Boolean).join(', ')}</p>
+                <p>
+                  {[companySettings.city, companySettings.state].filter(Boolean).join(', ')}
+                  {companySettings.pincode ? ` - ${companySettings.pincode}` : ''}
+                </p>
                 <p>Phone: <strong>{companySettings.phone}</strong> • Email: <strong>{companySettings.email}</strong></p>
                 <p>Website: <a href={companySettings.website} className="text-cyan-700 underline">{companySettings.website}</a></p>
                 {companySettings.gstin && (
@@ -109,7 +115,7 @@ Best regards,
               </div>
             </div>
 
-            <div className="sm:text-right shrink-0">
+            <div className="sm:text-right print:text-right shrink-0">
               <span className="text-xs font-black uppercase tracking-widest text-slate-400">
                 ORIGINAL TAX INVOICE
               </span>
@@ -144,7 +150,7 @@ Best regards,
           </div>
 
           {/* Client Details Section */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 p-4 rounded-xl bg-slate-50 border border-slate-200">
+          <div className="grid grid-cols-1 sm:grid-cols-2 print:grid-cols-2 gap-6 p-4 rounded-xl bg-slate-50 border border-slate-200 print-avoid-break">
             <div>
               <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider block mb-1">
                 Billed To (Client / Customer):
@@ -154,10 +160,10 @@ Best regards,
                 <p className="font-bold text-slate-700">{invoice.companyName}</p>
               )}
               <p className="text-slate-600 mt-1">Attn: {invoice.contactPerson || invoice.clientName}</p>
-              <p className="text-slate-600">{invoice.address}</p>
+              {invoice.address && <p className="text-slate-600">{invoice.address}</p>}
             </div>
 
-            <div className="sm:text-right space-y-1">
+            <div className="sm:text-right print:text-right space-y-1">
               <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider block mb-1">
                 Tax & Communication:
               </span>
@@ -211,8 +217,8 @@ Best regards,
           </div>
 
           {/* Totals & Banking Details */}
-          <div className="flex flex-col sm:flex-row justify-between items-start gap-6 pt-2">
-            <div className="w-full sm:w-1/2 p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
+          <div className="flex flex-col sm:flex-row print:flex-row justify-between items-start gap-6 pt-2 print-avoid-break">
+            <div className="w-full sm:w-1/2 print:w-1/2 p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
               <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider block">
                 Direct Bank Transfer & UPI Payment:
               </span>
@@ -229,7 +235,7 @@ Best regards,
               </div>
             </div>
 
-            <div className="w-full sm:w-72 space-y-2 text-xs">
+            <div className="w-full sm:w-72 print:w-72 space-y-2 text-xs">
               <div className="flex justify-between text-slate-600">
                 <span>Subtotal:</span>
                 <span className="font-mono font-semibold">{formatINR(invoice.subtotal)}</span>

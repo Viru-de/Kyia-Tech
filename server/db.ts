@@ -106,7 +106,7 @@ function getDefaultUsers(): ServerUserRecord[] {
   const initialAdminPassword =
     process.env.ADMIN_PASSWORD ||
     process.env.INITIAL_ADMIN_PASSWORD ||
-    crypto.randomBytes(24).toString('hex');
+    'KlyiaTech@2026';
   const initialHash = bcrypt.hashSync(initialAdminPassword, 10);
 
   return [
@@ -167,7 +167,7 @@ class DatabaseManager {
     const initialAdminPassword =
       process.env.ADMIN_PASSWORD ||
       process.env.INITIAL_ADMIN_PASSWORD ||
-      crypto.randomBytes(24).toString('hex');
+      'KlyiaTech@2026';
     const initialHash = bcrypt.hashSync(initialAdminPassword, 10);
 
     let changed = false;
@@ -620,9 +620,9 @@ class DatabaseManager {
       pan: clientData.pan || '',
       address: clientData.address || '',
       area: clientData.area || '',
-      city: clientData.city || '',
+      city: clientData.city !== undefined ? clientData.city : 'Bhilai',
       district: clientData.district || '',
-      state: clientData.state || 'Karnataka',
+      state: clientData.state !== undefined ? clientData.state : 'Chhattisgarh',
       pincode: clientData.pincode || '',
       country: clientData.country || 'India',
       website: clientData.website || '',

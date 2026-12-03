@@ -69,7 +69,7 @@ const AppLayout: React.FC = () => {
   }
 
   return (
-    <div className="min-h-screen bg-slate-100 flex flex-col font-sans">
+    <div className="min-h-screen bg-slate-100 print:bg-white flex flex-col font-sans">
       {/* Sidebar Navigation */}
       <Sidebar
         mobileOpen={mobileSidebarOpen}
@@ -77,13 +77,13 @@ const AppLayout: React.FC = () => {
       />
 
       {/* Main Content Area */}
-      <div className="lg:pl-64 flex flex-col flex-1 min-w-0">
+      <div className="lg:pl-64 print:pl-0 flex flex-col flex-1 min-w-0">
         <Header
           onToggleMobileMenu={() => setMobileSidebarOpen(!mobileSidebarOpen)}
           onOpenQuickAction={handleOpenQuickAction}
         />
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto pb-16">
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 print:p-0 max-w-7xl print:max-w-none w-full mx-auto pb-16">
           {currentTab === 'dashboard' && (
             <DashboardView onOpenQuickAction={handleOpenQuickAction} />
           )}

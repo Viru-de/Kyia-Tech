@@ -27,9 +27,9 @@ export const ClientFormModal: React.FC<ClientFormModalProps> = ({
     pan: '',
     address: '',
     area: '',
-    city: 'Bengaluru',
-    district: 'Bengaluru Urban',
-    state: 'Karnataka',
+    city: 'Bhilai',
+    district: '',
+    state: 'Chhattisgarh',
     pincode: '',
     country: 'India',
     website: '',
@@ -65,9 +65,9 @@ export const ClientFormModal: React.FC<ClientFormModalProps> = ({
         pan: clientToEdit.pan || '',
         address: clientToEdit.address || '',
         area: clientToEdit.area || '',
-        city: clientToEdit.city || 'Bengaluru',
-        district: clientToEdit.district || 'Bengaluru Urban',
-        state: clientToEdit.state || 'Karnataka',
+        city: clientToEdit.city || '',
+        district: clientToEdit.district || '',
+        state: clientToEdit.state || '',
         pincode: clientToEdit.pincode || '',
         country: clientToEdit.country || 'India',
         website: clientToEdit.website || '',
@@ -96,9 +96,9 @@ export const ClientFormModal: React.FC<ClientFormModalProps> = ({
         pan: '',
         address: '',
         area: '',
-        city: 'Bengaluru',
-        district: 'Bengaluru Urban',
-        state: 'Karnataka',
+        city: 'Bhilai',
+        district: '',
+        state: 'Chhattisgarh',
         pincode: '',
         country: 'India',
         website: '',
@@ -546,7 +546,7 @@ export const ClientFormModal: React.FC<ClientFormModalProps> = ({
                 type="text"
                 value={formData.city}
                 onChange={(e) => setFormData({ ...formData, city: e.target.value })}
-                placeholder="Bengaluru"
+                placeholder="Bhilai"
                 className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-cyan-500"
               />
             </div>
@@ -559,7 +559,7 @@ export const ClientFormModal: React.FC<ClientFormModalProps> = ({
                 type="text"
                 value={formData.state}
                 onChange={(e) => setFormData({ ...formData, state: e.target.value })}
-                placeholder="Karnataka"
+                placeholder="Chhattisgarh"
                 className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-cyan-500"
               />
             </div>

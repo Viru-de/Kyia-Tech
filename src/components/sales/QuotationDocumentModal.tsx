@@ -3,8 +3,8 @@ import { Quotation } from '../../types';
 import { Modal } from '../common/Modal';
 import { Watermark } from '../common/Watermark';
 import { useApp } from '../../context/AppContext';
-import { formatINR, formatDate, openWhatsAppChat } from '../../utils/formatters';
-import { Printer, Download, MessageCircle, FileText, CheckCircle, Edit2, Share2, Sparkles } from 'lucide-react';
+import { formatINR, formatDate, openWhatsAppChat, deduplicateTerms } from '../../utils/formatters';
+import { Printer, MessageCircle, FileText } from 'lucide-react';
 
 interface QuotationDocumentModalProps {
   isOpen: boolean;
@@ -23,8 +23,12 @@ export const QuotationDocumentModal: React.FC<QuotationDocumentModalProps> = ({
 
   if (!isOpen || !quotation) return null;
 
+  const displayTerms = deduplicateTerms(quotation.terms);
+
   const handlePrint = () => {
-    window.print();
+    requestAnimationFrame(() => {
+      window.print();
+    });
   };
 
   const handleSendWhatsApp = () => {
@@ -62,6 +66,7 @@ Best regards,
       isOpen={isOpen}
       onClose={onClose}
       maxWidth="4xl"
+      printable
       title={`Quotation Preview — ${quotation.quotationNumber}`}
       subtitle="Executive A4 document format ready for client approval, print and PDF export"
       headerActions={
@@ -101,7 +106,7 @@ Best regards,
         {/* Relative content on top of watermark */}
         <div className="relative z-10 space-y-6">
           {/* Header section */}
-          <div className="flex flex-col sm:flex-row justify-between items-start gap-6 border-b-2 border-slate-900 pb-6">
+          <div className="flex flex-col sm:flex-row print:flex-row justify-between items-start gap-6 border-b-2 border-slate-900 pb-6">
             <div>
               <div className="flex items-center gap-2">
                 <div className="w-8 h-8 rounded-lg bg-slate-950 text-white flex items-center justify-center font-black text-xs">
@@ -115,8 +120,11 @@ Best regards,
                 {companySettings.tagline || 'Web • Software • Digital • AI Solutions'}
               </p>
               <div className="text-[11px] text-slate-600 mt-2 space-y-0.5">
-                <p>{companySettings.address}, {companySettings.area}</p>
-                <p>{companySettings.city}, {companySettings.state} - {companySettings.pincode}</p>
+                <p>{[companySettings.address, companySettings.area].filter(Boolean).join(', ')}</p>
+                <p>
+                  {[companySettings.city, companySettings.state].filter(Boolean).join(', ')}
+                  {companySettings.pincode ? ` - ${companySettings.pincode}` : ''}
+                </p>
                 <p>Phone: <strong>{companySettings.phone}</strong> • Email: <strong>{companySettings.email}</strong></p>
                 <p>Website: <a href={companySettings.website} className="text-cyan-700 underline">{companySettings.website}</a></p>
                 {companySettings.gstin && (
@@ -125,7 +133,7 @@ Best regards,
               </div>
             </div>
 
-            <div className="sm:text-right shrink-0">
+            <div className="sm:text-right print:text-right shrink-0">
               <span className="text-xs font-black uppercase tracking-widest text-slate-400">
                 PROPOSAL & ESTIMATE
               </span>
@@ -149,7 +157,7 @@ Best regards,
           </div>
 
           {/* Client Details Section */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 p-4 rounded-xl bg-slate-50 border border-slate-200">
+          <div className="grid grid-cols-1 sm:grid-cols-2 print:grid-cols-2 gap-6 p-4 rounded-xl bg-slate-50 border border-slate-200 print-avoid-break">
             <div>
               <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider block mb-1">
                 Quotation Issued To:
@@ -159,10 +167,10 @@ Best regards,
                 <p className="font-bold text-slate-700">{quotation.companyName}</p>
               )}
               <p className="text-slate-600 mt-1">Attn: {quotation.contactPerson || quotation.clientName}</p>
-              <p className="text-slate-600">{quotation.address}</p>
+              {quotation.address && <p className="text-slate-600">{quotation.address}</p>}
             </div>
 
-            <div className="sm:text-right space-y-1">
+            <div className="sm:text-right print:text-right space-y-1">
               <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider block mb-1">
                 Client Contact Details:
               </span>
@@ -218,9 +226,9 @@ Best regards,
           </div>
 
           {/* Totals & GST Summary */}
-          <div className="flex flex-col sm:flex-row justify-between items-start gap-6 pt-2">
+          <div className="flex flex-col sm:flex-row print:flex-row justify-between items-start gap-6 pt-2 print-avoid-break">
             {/* Bank details & UPI */}
-            <div className="w-full sm:w-1/2 p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
+            <div className="w-full sm:w-1/2 print:w-1/2 p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
               <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider block">
                 Official Banking & Payment Details:
               </span>
@@ -238,7 +246,7 @@ Best regards,
             </div>
 
             {/* Calculations Breakdown */}
-            <div className="w-full sm:w-72 space-y-2 text-xs">
+            <div className="w-full sm:w-72 print:w-72 space-y-2 text-xs">
               <div className="flex justify-between text-slate-600">
                 <span>Subtotal:</span>
                 <span className="font-mono font-semibold">{formatINR(quotation.subtotal)}</span>
@@ -280,21 +288,23 @@ Best regards,
           </div>
 
           {/* Terms & Conditions */}
-          <div className="pt-4 border-t border-slate-200">
-            <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider block mb-2">
-              Terms & Conditions:
-            </span>
-            <ol className="list-decimal list-inside text-[11px] text-slate-600 space-y-1">
-              {quotation.terms?.map((term, index) => (
-                <li key={index} className="leading-relaxed">
-                  {term}
-                </li>
-              ))}
-            </ol>
-          </div>
+          {displayTerms.length > 0 && (
+            <div className="pt-4 border-t border-slate-200 print-avoid-break">
+              <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider block mb-2">
+                Terms & Conditions:
+              </span>
+              <ol className="list-decimal list-inside text-[11px] text-slate-600 space-y-1">
+                {displayTerms.map((term, index) => (
+                  <li key={index} className="leading-relaxed">
+                    {term}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
 
           {/* Document Signatures & Authorized Seal */}
-          <div className="pt-8 flex justify-between items-end">
+          <div className="pt-8 flex justify-between items-end print-avoid-break">
             <div className="text-[11px] text-slate-500">
               <p>Client Acceptance:</p>
               <div className="h-10 border-b border-slate-300 w-48 mt-2" />

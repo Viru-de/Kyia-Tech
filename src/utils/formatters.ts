@@ -258,3 +258,53 @@ export function exportToCSV(filename: string, rows: (string | number)[][]): void
   link.click();
   document.body.removeChild(link);
 }
+
+/**
+ * Normalize whitespace in a Terms & Conditions entry while preserving casing
+ */
+export function cleanTermText(term: string): string {
+  return (term || '').trim().replace(/\s+/g, ' ');
+}
+
+/**
+ * Canonical comparison key for Terms & Conditions (trimmed, single-spaced, case-insensitive)
+ */
+export function normalizeTermKey(term: string): string {
+  return cleanTermText(term).toLowerCase();
+}
+
+/**
+ * Check if a candidate term duplicates any existing term (ignoring extra whitespace & casing)
+ */
+export function isDuplicateTerm(
+  existingTerms: string[],
+  candidate: string,
+  excludeIndex?: number
+): boolean {
+  const candidateKey = normalizeTermKey(candidate);
+  if (!candidateKey) return false;
+  return existingTerms.some((term, idx) => {
+    if (excludeIndex !== undefined && idx === excludeIndex) return false;
+    return normalizeTermKey(term) === candidateKey;
+  });
+}
+
+/**
+ * Remove duplicate Terms & Conditions for display/printing without mutating source arrays
+ */
+export function deduplicateTerms(terms: string[] | undefined | null): string[] {
+  if (!Array.isArray(terms)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const term of terms) {
+    const cleaned = cleanTermText(term);
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(cleaned);
+    }
+  }
+  return result;
+}
+

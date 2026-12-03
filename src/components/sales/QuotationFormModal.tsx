@@ -2,8 +2,9 @@ import React, { useState, useEffect } from 'react';
 import { Quotation, QuotationItem, QuotationStatus } from '../../types';
 import { Modal } from '../common/Modal';
 import { useApp } from '../../context/AppContext';
-import { formatINR, calculateGST } from '../../utils/formatters';
-import { Plus, Trash2, ArrowUp, ArrowDown } from 'lucide-react';
+import { formatINR, calculateGST, cleanTermText, isDuplicateTerm, deduplicateTerms, normalizeTermKey } from '../../utils/formatters';
+import { initialCompanySettings } from '../../context/initialData';
+import { Plus, Trash2, ArrowUp, ArrowDown, AlertTriangle } from 'lucide-react';
 
 interface QuotationFormModalProps {
   isOpen: boolean;
@@ -30,7 +31,9 @@ export const QuotationFormModal: React.FC<QuotationFormModalProps> = ({
   const [isInterstate, setIsInterstate] = useState<boolean>(false);
   const [status, setStatus] = useState<QuotationStatus>('Draft');
   const [notes, setNotes] = useState<string>('Thank you for giving us the opportunity to quote.');
-  const [terms, setTerms] = useState<string[]>(companySettings.quotationTerms);
+  const [terms, setTerms] = useState<string[]>(() => deduplicateTerms(companySettings.quotationTerms));
+  const [newTermInput, setNewTermInput] = useState<string>('');
+  const [termError, setTermError] = useState<string>('');
 
   const [items, setItems] = useState<QuotationItem[]>([
     {
@@ -53,7 +56,7 @@ export const QuotationFormModal: React.FC<QuotationFormModalProps> = ({
       setIsInterstate(quotationToEdit.isInterstate);
       setStatus(quotationToEdit.status);
       setNotes(quotationToEdit.notes);
-      setTerms(quotationToEdit.terms || companySettings.quotationTerms);
+      setTerms(quotationToEdit.terms || []);
       setItems(quotationToEdit.items || []);
     } else {
       const clientId = defaultClientId || (clients[0]?.id ?? '');
@@ -66,7 +69,7 @@ export const QuotationFormModal: React.FC<QuotationFormModalProps> = ({
       );
       setStatus('Draft');
       setNotes('Thank you for considering Klyia Technology. We look forward to working with you.');
-      setTerms(companySettings.quotationTerms);
+      setTerms(deduplicateTerms(companySettings.quotationTerms));
       setItems([
         {
           id: `it-${Date.now()}`,
@@ -80,6 +83,8 @@ export const QuotationFormModal: React.FC<QuotationFormModalProps> = ({
         },
       ]);
     }
+    setNewTermInput('');
+    setTermError('');
   }, [quotationToEdit, defaultClientId, isOpen]);
 
   // When client changes, check if interstate (e.g. not Karnataka)
@@ -150,6 +155,27 @@ export const QuotationFormModal: React.FC<QuotationFormModalProps> = ({
   const avgGstPercent = items.length > 0 ? items[0].gstPercent : 18;
   const gstResult = calculateGST(taxableAmount, avgGstPercent, isInterstate);
 
+  const predefinedTermsPool = deduplicateTerms([
+    ...companySettings.quotationTerms,
+    ...initialCompanySettings.quotationTerms,
+    'All deliverables are subject to Klyia Technology service level agreements.',
+  ]);
+
+  const handleAddTerm = (candidate: string) => {
+    const cleaned = cleanTermText(candidate);
+    if (!cleaned) {
+      setTermError('Please enter a valid term & condition before adding.');
+      return;
+    }
+    if (isDuplicateTerm(terms, cleaned)) {
+      setTermError('This term & condition already exists. Duplicate terms are not allowed.');
+      return;
+    }
+    setTermError('');
+    setTerms((prev) => [...prev, cleaned]);
+    setNewTermInput('');
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const cl = clients.find((c) => c.id === selectedClient);
@@ -157,6 +183,18 @@ export const QuotationFormModal: React.FC<QuotationFormModalProps> = ({
       alert('Please select a valid client');
       return;
     }
+
+    const seenTerms = new Set<string>();
+    for (const term of terms) {
+      const key = normalizeTermKey(term);
+      if (!key) continue;
+      if (seenTerms.has(key)) {
+        setTermError('Duplicate Terms & Conditions detected. Please remove or edit duplicate entries before saving.');
+        return;
+      }
+      seenTerms.add(key);
+    }
+    setTermError('');
 
     const payload = {
       quotationDate,
@@ -458,6 +496,105 @@ export const QuotationFormModal: React.FC<QuotationFormModalProps> = ({
               <span>Grand Total:</span>
               <span className="text-cyan-700 font-mono">{formatINR(gstResult.grandTotal)}</span>
             </div>
+          </div>
+        </div>
+
+        {/* Quotation Terms & Conditions */}
+        <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+          <div className="flex items-center justify-between">
+            <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
+              Terms & Conditions
+            </h4>
+            <span className="text-[11px] text-slate-500">
+              {terms.length} term{terms.length === 1 ? '' : 's'}
+            </span>
+          </div>
+
+          {termError && (
+            <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs font-medium flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>{termError}</span>
+            </div>
+          )}
+
+          {terms.length > 0 && (
+            <div className="space-y-2 max-h-48 overflow-y-auto pr-1 custom-scrollbar">
+              {terms.map((term, index) => (
+                <div key={index} className="flex items-start gap-2">
+                  <span className="w-5 text-center font-bold text-slate-400 text-xs pt-1.5">
+                    {index + 1}.
+                  </span>
+                  <input
+                    type="text"
+                    value={term}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      const copy = [...terms];
+                      copy[index] = val;
+                      setTerms(copy);
+                      if (isDuplicateTerm(copy, val, index)) {
+                        setTermError('This term & condition already exists. Duplicate terms are not allowed.');
+                      } else {
+                        setTermError('');
+                      }
+                    }}
+                    className="flex-1 px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 bg-white focus:outline-none focus:ring-1 focus:ring-cyan-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTerms((prev) => prev.filter((_, i) => i !== index));
+                      setTermError('');
+                    }}
+                    className="p-1.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                    title="Remove term"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="flex flex-col sm:flex-row gap-2 pt-1">
+            <input
+              type="text"
+              value={newTermInput}
+              onChange={(e) => {
+                setNewTermInput(e.target.value);
+                if (termError) setTermError('');
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleAddTerm(newTermInput);
+                }
+              }}
+              placeholder="Add custom term & condition..."
+              className="flex-1 px-3 py-1.5 text-xs rounded-lg border border-slate-300 bg-white focus:outline-none focus:ring-1 focus:ring-cyan-500"
+            />
+            <button
+              type="button"
+              onClick={() => handleAddTerm(newTermInput)}
+              className="px-3 py-1.5 text-xs font-semibold text-cyan-700 bg-cyan-50 hover:bg-cyan-100 border border-cyan-200 rounded-lg flex items-center justify-center gap-1 cursor-pointer transition-colors shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Add Term
+            </button>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5 pt-1">
+            {predefinedTermsPool.map((preset, i) => (
+              <button
+                key={i}
+                type="button"
+                onClick={() => handleAddTerm(preset)}
+                className="text-left px-2 py-1 text-[10px] font-medium text-slate-700 bg-white hover:bg-cyan-50 hover:text-cyan-800 border border-slate-200 rounded-md transition-colors cursor-pointer"
+                title={preset}
+              >
+                + {preset.length > 52 ? `${preset.slice(0, 52)}...` : preset}
+              </button>
+            ))}
           </div>
         </div>
 

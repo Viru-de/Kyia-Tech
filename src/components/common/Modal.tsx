@@ -1,4 +1,5 @@
 import React, { ReactNode, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 
 interface ModalProps {
@@ -9,6 +10,7 @@ interface ModalProps {
   children: ReactNode;
   maxWidth?: 'sm' | 'md' | 'lg' | 'xl' | '2xl' | '3xl' | '4xl' | '5xl' | 'full';
   headerActions?: ReactNode;
+  printable?: boolean;
 }
 
 export const Modal: React.FC<ModalProps> = ({
@@ -19,6 +21,7 @@ export const Modal: React.FC<ModalProps> = ({
   children,
   maxWidth = '2xl',
   headerActions,
+  printable = false,
 }) => {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -28,13 +31,19 @@ export const Modal: React.FC<ModalProps> = ({
     };
     if (isOpen) {
       document.body.style.overflow = 'hidden';
+      if (printable) {
+        document.body.classList.add('printing-modal-active');
+      }
       window.addEventListener('keydown', handleKeyDown);
     }
     return () => {
       document.body.style.overflow = '';
+      if (printable) {
+        document.body.classList.remove('printing-modal-active');
+      }
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [isOpen, onClose]);
+  }, [isOpen, onClose, printable]);
 
   if (!isOpen) return null;
 
@@ -50,14 +59,20 @@ export const Modal: React.FC<ModalProps> = ({
     full: 'max-w-[96vw]',
   };
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 overflow-y-auto bg-slate-950/60 backdrop-blur-xs no-print animate-in fade-in duration-200">
+  const modalContent = (
+    <div
+      className={`fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 overflow-y-auto bg-slate-950/60 backdrop-blur-xs animate-in fade-in duration-200 ${
+        printable ? 'print-modal-backdrop' : 'no-print'
+      }`}
+    >
       <div
-        className={`relative w-full ${maxWidthClasses[maxWidth]} bg-white rounded-2xl shadow-2xl border border-slate-200/80 overflow-hidden flex flex-col max-h-[92vh] animate-in zoom-in-95 duration-200`}
+        className={`relative w-full ${maxWidthClasses[maxWidth]} bg-white rounded-2xl shadow-2xl border border-slate-200/80 overflow-hidden flex flex-col max-h-[92vh] animate-in zoom-in-95 duration-200 ${
+          printable ? 'print-modal-dialog' : ''
+        }`}
       >
         {/* Header */}
         {(title || headerActions) && (
-          <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 bg-slate-50/50">
+          <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 bg-slate-50/50 no-print">
             <div>
               {typeof title === 'string' ? (
                 <h3 className="text-lg font-bold text-slate-900 tracking-tight">{title}</h3>
@@ -83,8 +98,16 @@ export const Modal: React.FC<ModalProps> = ({
         )}
 
         {/* Content */}
-        <div className="p-6 overflow-y-auto grow custom-scrollbar">{children}</div>
+        <div className={`p-6 overflow-y-auto grow custom-scrollbar ${printable ? 'print-modal-body' : ''}`}>
+          {children}
+        </div>
       </div>
     </div>
   );
+
+  if (printable && typeof document !== 'undefined') {
+    return createPortal(modalContent, document.body);
+  }
+
+  return modalContent;
 };
